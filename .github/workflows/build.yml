@@ -52,9 +52,15 @@ jobs:
           export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
           export KBUILD_BUILD_HOST=ci KBUILD_BUILD_USER=otgkeep
           cd kernel
-          make -s O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-               fire_defconfig
+          if [ -f configs/device.config ]; then
+            echo "== используем закоммиченный конфиг устройства =="
+            mkdir -p out && cp configs/device.config out/.config
+          else
+            echo "== fire_defconfig (может разойтись с ромом по Module.symvers) =="
+            make -s O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+                 OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+                 fire_defconfig
+          fi
           # DEBUG_INFO не нужен, а места на раннере мало
           ./scripts/config --file out/.config -d DEBUG_INFO -d DEBUG_INFO_DWARF4 \
                -d DEBUG_INFO_REDUCED -d DEBUG_INFO_SPLIT -e MODULES -e MODVERSIONS -e KPROBES || true
