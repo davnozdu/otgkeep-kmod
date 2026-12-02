@@ -2,8 +2,10 @@ name: build-kmod
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
+
+concurrency:
+  group: build-kmod
+  cancel-in-progress: false
 
 jobs:
   build:
