@@ -1,0 +1,5 @@
+otgkeep
+*.o
+*.ko
+*.mod.c
+.tmp_versions
