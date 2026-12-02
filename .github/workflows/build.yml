@@ -34,20 +34,19 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev \
-            device-tree-compiler gcc-aarch64-linux-gnu python3 zstd
+            device-tree-compiler gcc-aarch64-linux-gnu python3 zstd \
+            clang lld llvm
 
-      - name: Toolchain (AOSP clang r563880, тот же, что собирал ром)
+      - name: Toolchain
         run: |
-          mkdir -p "$HOME/clang"
-          curl -sSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r563880.tar.gz" \
-            | tar -xz -C "$HOME/clang"
-          "$HOME/clang/bin/clang" --version | head -2
+          clang --version | head -2
+          ld.lld --version
+          llvm-ar --version | head -1
 
       - name: Build kernel + Module.symvers
         run: |
           set -euo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
-          export ARCH=arm64 SUBARCH=arm64
+                    export ARCH=arm64 SUBARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm
           export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
@@ -64,15 +63,14 @@ jobs:
                olddefconfig
           make O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
                OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-               -j"$(nproc)" Image
+               -j"$(nproc)" vmlinux
           ls -l out/Module.symvers
           grep -c . out/Module.symvers
 
       - name: Build otgkeep_kmod.ko
         run: |
           set -euo pipefail
-          export PATH="$HOME/clang/bin:$PATH"
-          make -C kernel O="$PWD/kernel/out" M="$PWD" ARCH=arm64 \
+                    make -C kernel O="$PWD/kernel/out" M="$PWD" ARCH=arm64 \
                CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
                OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
                modules
