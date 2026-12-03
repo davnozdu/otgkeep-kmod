@@ -126,12 +126,8 @@ static int __init otgkeep_init(void)
 		return ret;
 	}
 
-	ret = usb_register_notify(&usb_nb);
-	if (ret) {
-		pr_err(DRV_NAME ": usb_register_notify failed: %d\n", ret);
-		unregister_kprobe(&kp);
-		return ret;
-	}
+	/* в 4.19 usb_register_notify() возвращает void */
+	usb_register_notify(&usb_nb);
 
 	pr_info(DRV_NAME ": armed (addr 0x%02x, VID %04x)\n", CHG_I2C_ADDR, XREAL_VID);
 	return 0;
