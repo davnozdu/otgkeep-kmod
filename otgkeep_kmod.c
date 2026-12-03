@@ -37,6 +37,7 @@ static atomic_t xreal_present = ATOMIC_INIT(0);
 static unsigned long forced;
 static unsigned long seen_add, seen_remove;
 static unsigned long seen_reg03;
+static unsigned long set_otg_calls, set_otg_forced;
 
 /*
  * Detach приходит РАНЬШЕ, чем PD-стек снимает питание: линк рвётся,
@@ -194,11 +195,40 @@ static struct kprobe kp_smbus = {
 	.pre_handler = smbus_pre,
 };
 
+/*
+ * Главный хук: SYV690_set_otg(chg_dev, en) снимает питание ДВУМЯ путями —
+ * gpio_set_value(otg_en_gpio, en) и regmap-запись бита F_OTG_CFG в REG03.
+ * GPIO выключается первым, поэтому удержание бита в регистре ничего не даёт.
+ * Перехватываем саму функцию и передаём en = 1.
+ * x0 = chg_dev, x1 = en
+ */
+static int set_otg_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	unsigned long en = regs->regs[1];
+
+	set_otg_calls++;
+	if (!atomic_read(&xreal_present))
+		return 0;
+	if (en)
+		return 0;
+
+	regs->regs[1] = 1;
+	set_otg_forced++;
+	pr_info_ratelimited(DRV_NAME ": set_otg(0) blocked, en kept 1 (total %lu)\n",
+			    set_otg_forced);
+	return 0;
+}
+
+static struct kprobe kp_otg = {
+	.symbol_name = "SYV690_set_otg",
+	.pre_handler = set_otg_pre,
+};
+
 static int otgkeep_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu\n",
+	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu set_otg_calls=%lu set_otg_forced=%lu\n",
 		   atomic_read(&xreal_present), forced, seen_reg03,
-		   seen_add, seen_remove);
+		   seen_add, seen_remove, set_otg_calls, set_otg_forced);
 	return 0;
 }
 
@@ -234,6 +264,13 @@ static int __init otgkeep_init(void)
 		return ret;
 	}
 
+	/* не критично: остальные хуки продолжат работать */
+	ret = register_kprobe(&kp_otg);
+	if (ret)
+		pr_err(DRV_NAME ": register_kprobe(SYV690_set_otg) failed: %d\n", ret);
+	else
+		pr_info(DRV_NAME ": hooked SYV690_set_otg\n");
+
 	/* в 4.19 usb_register_notify() возвращает void */
 	usb_register_notify(&usb_nb);
 
@@ -248,6 +285,7 @@ static void __exit otgkeep_exit(void)
 	remove_proc_entry(DRV_NAME, NULL);
 	del_timer_sync(&guard_timer);
 	usb_unregister_notify(&usb_nb);
+	unregister_kprobe(&kp_otg);
 	unregister_kprobe(&kp_smbus);
 	unregister_kprobe(&kp);
 	pr_info(DRV_NAME ": unloaded, intercepted %lu, reg03 seen %lu, add %lu, remove %lu\n",
