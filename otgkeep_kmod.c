@@ -38,6 +38,8 @@ static unsigned long forced;
 static unsigned long seen_add, seen_remove;
 static unsigned long seen_reg03;
 static unsigned long set_otg_calls, set_otg_forced;
+static unsigned long vbus_calls, vbus_forced;
+static bool vbus_hooked;
 
 /*
  * Detach приходит РАНЬШЕ, чем PD-стек снимает питание: линк рвётся,
@@ -224,11 +226,37 @@ static struct kprobe kp_otg = {
 	.pre_handler = set_otg_pre,
 };
 
+/*
+ * Настоящий выключатель VBUS: mtk_usb_extcon_set_vbus_v1(is_on).
+ * В трейсе он идёт на 200 мкс раньше SYV690_set_otg:
+ *   TCPC HardResetAlert -> SRC_HRESET_RECV -> "source vbus = 0mv" -> is_on=0
+ * x0 = is_on
+ */
+static int extcon_vbus_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	vbus_calls++;
+	if (!atomic_read(&xreal_present))
+		return 0;
+	if (regs->regs[0])
+		return 0;
+
+	regs->regs[0] = 1;
+	vbus_forced++;
+	pr_info_ratelimited(DRV_NAME ": VBUS off blocked (total %lu)\n", vbus_forced);
+	return 0;
+}
+
+static struct kprobe kp_vbus = {
+	.symbol_name = "mtk_usb_extcon_set_vbus_v1",
+	.pre_handler = extcon_vbus_pre,
+};
+
 static int otgkeep_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu set_otg_calls=%lu set_otg_forced=%lu\n",
+	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu set_otg_calls=%lu set_otg_forced=%lu vbus_calls=%lu vbus_forced=%lu\n",
 		   atomic_read(&xreal_present), forced, seen_reg03,
-		   seen_add, seen_remove, set_otg_calls, set_otg_forced);
+		   seen_add, seen_remove, set_otg_calls, set_otg_forced,
+		   vbus_calls, vbus_forced);
 	return 0;
 }
 
@@ -271,6 +299,14 @@ static int __init otgkeep_init(void)
 	else
 		pr_info(DRV_NAME ": hooked SYV690_set_otg\n");
 
+	ret = register_kprobe(&kp_vbus);
+	if (ret)
+		pr_err(DRV_NAME ": register_kprobe(mtk_usb_extcon_set_vbus_v1) failed: %d\n", ret);
+	else {
+		vbus_hooked = true;
+		pr_info(DRV_NAME ": hooked mtk_usb_extcon_set_vbus_v1\n");
+	}
+
 	/* в 4.19 usb_register_notify() возвращает void */
 	usb_register_notify(&usb_nb);
 
@@ -285,6 +321,8 @@ static void __exit otgkeep_exit(void)
 	remove_proc_entry(DRV_NAME, NULL);
 	del_timer_sync(&guard_timer);
 	usb_unregister_notify(&usb_nb);
+	if (vbus_hooked)
+		unregister_kprobe(&kp_vbus);
 	unregister_kprobe(&kp_otg);
 	unregister_kprobe(&kp_smbus);
 	unregister_kprobe(&kp);
