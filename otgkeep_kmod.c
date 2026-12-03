@@ -40,6 +40,9 @@ static unsigned long seen_reg03;
 static unsigned long set_otg_calls, set_otg_forced;
 static unsigned long vbus_calls, vbus_forced;
 static bool vbus_hooked;
+static unsigned long ilmt_calls, ilmt_forced;
+static bool ilmt_hooked;
+#define BOOST_ILMT_MAX_UA 2450000
 
 /*
  * Detach приходит РАНЬШЕ, чем PD-стек снимает питание: линк рвётся,
@@ -251,12 +254,37 @@ static struct kprobe kp_vbus = {
 	.pre_handler = extcon_vbus_pre,
 };
 
+/*
+ * Лимит тока OTG-буста: драйвер ставит 1.65 А, чего очкам не хватает.
+ * При превышении буст проседает, очки ловят провал VBUS и шлют PD Hard Reset.
+ * Держим максимум из таблицы (2.45 А). x1 = curr (u32, мкА)
+ */
+static int boost_ilmt_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	ilmt_calls++;
+	if (!atomic_read(&xreal_present))
+		return 0;
+	if ((u32)regs->regs[1] >= BOOST_ILMT_MAX_UA)
+		return 0;
+
+	regs->regs[1] = BOOST_ILMT_MAX_UA;
+	ilmt_forced++;
+	pr_info_ratelimited(DRV_NAME ": boost limit -> %d uA (total %lu)\n",
+			    BOOST_ILMT_MAX_UA, ilmt_forced);
+	return 0;
+}
+
+static struct kprobe kp_ilmt = {
+	.symbol_name = "SYV690_set_boost_ilmt",
+	.pre_handler = boost_ilmt_pre,
+};
+
 static int otgkeep_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu set_otg_calls=%lu set_otg_forced=%lu vbus_calls=%lu vbus_forced=%lu\n",
+	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu set_otg_calls=%lu set_otg_forced=%lu vbus_calls=%lu vbus_forced=%lu ilmt_calls=%lu ilmt_forced=%lu\n",
 		   atomic_read(&xreal_present), forced, seen_reg03,
 		   seen_add, seen_remove, set_otg_calls, set_otg_forced,
-		   vbus_calls, vbus_forced);
+		   vbus_calls, vbus_forced, ilmt_calls, ilmt_forced);
 	return 0;
 }
 
@@ -307,6 +335,14 @@ static int __init otgkeep_init(void)
 		pr_info(DRV_NAME ": hooked mtk_usb_extcon_set_vbus_v1\n");
 	}
 
+	ret = register_kprobe(&kp_ilmt);
+	if (ret)
+		pr_err(DRV_NAME ": register_kprobe(SYV690_set_boost_ilmt) failed: %d\n", ret);
+	else {
+		ilmt_hooked = true;
+		pr_info(DRV_NAME ": hooked SYV690_set_boost_ilmt\n");
+	}
+
 	/* в 4.19 usb_register_notify() возвращает void */
 	usb_register_notify(&usb_nb);
 
@@ -321,6 +357,8 @@ static void __exit otgkeep_exit(void)
 	remove_proc_entry(DRV_NAME, NULL);
 	del_timer_sync(&guard_timer);
 	usb_unregister_notify(&usb_nb);
+	if (ilmt_hooked)
+		unregister_kprobe(&kp_ilmt);
 	if (vbus_hooked)
 		unregister_kprobe(&kp_vbus);
 	unregister_kprobe(&kp_otg);
