@@ -1,0 +1,6 @@
+id=otgkeep
+name=OTG Keep-Alive for XREAL One Pro
+version=v1.0
+versionCode=1
+author=davnozdu
+description=Не даёт PD-стеку MTK снимать VBUS с очков XREAL: перехватывает запись REG03 (OTG_CONFIG) в SYV690 до чипа. Срабатывает только когда на шине устройство XREAL (VID 3318).

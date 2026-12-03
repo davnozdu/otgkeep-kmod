@@ -20,6 +20,8 @@
 #include <linux/usb.h>
 #include <linux/atomic.h>
 #include <linux/byteorder/generic.h>
+#include <linux/timer.h>
+#include <linux/jiffies.h>
 
 #define DRV_NAME		"otgkeep"
 #define XREAL_VID		0x3318
@@ -32,6 +34,21 @@
 static atomic_t xreal_present = ATOMIC_INIT(0);
 static unsigned long forced;
 static unsigned long seen_add, seen_remove;
+static unsigned long seen_reg03;
+
+/*
+ * Detach приходит РАНЬШЕ, чем PD-стек снимает питание: линк рвётся,
+ * через ~1.3 с идёт HardReset и otg_en = 0. Если сбрасывать флаг сразу,
+ * к моменту выключения охрана уже снята. Поэтому держим её ещё 10 с.
+ */
+#define GUARD_GRACE_SEC 10
+static struct timer_list guard_timer;
+
+static void guard_expire(unsigned long data)
+{
+	atomic_set(&xreal_present, 0);
+	pr_info(DRV_NAME ": grace over, hands off\n");
+}
 
 static int usb_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -44,6 +61,7 @@ static int usb_notify(struct notifier_block *nb, unsigned long action, void *dat
 
 	switch (action) {
 	case USB_DEVICE_ADD:
+		del_timer(&guard_timer);
 		atomic_set(&xreal_present, 1);
 		seen_add++;
 		pr_info(DRV_NAME ": XREAL %04x:%04x attached, guarding OTG\n",
@@ -51,9 +69,11 @@ static int usb_notify(struct notifier_block *nb, unsigned long action, void *dat
 			le16_to_cpu(udev->descriptor.idProduct));
 		break;
 	case USB_DEVICE_REMOVE:
-		atomic_set(&xreal_present, 0);
 		seen_remove++;
-		pr_info(DRV_NAME ": XREAL detached, hands off\n");
+		/* не снимаем охрану сразу — даём окно на PD hard reset */
+		mod_timer(&guard_timer, jiffies + GUARD_GRACE_SEC * HZ);
+		pr_info(DRV_NAME ": XREAL detached, holding guard %d s\n",
+			GUARD_GRACE_SEC);
 		break;
 	default:
 		break;
@@ -115,13 +135,22 @@ static int smbus_pre(struct kprobe *p, struct pt_regs *regs)
 	unsigned long proto = regs->regs[5];
 	union i2c_smbus_data *data = (union i2c_smbus_data *)regs->regs[6];
 
-	if (!atomic_read(&xreal_present))
-		return 0;
 	if (addr != CHG_I2C_ADDR)
 		return 0;
 	if (rw != I2C_SMBUS_WRITE)
 		return 0;
 	if (proto != I2C_SMBUS_BYTE_DATA || !data)
+		return 0;
+
+	/* диагностика: видим ли мы вообще записи в REG03 */
+	if (cmd == REG_OTG) {
+		seen_reg03++;
+		if (seen_reg03 <= 5)
+			pr_info(DRV_NAME ": saw REG03 write 0x%02x (seen %lu)\n",
+				data->byte, seen_reg03);
+	}
+
+	if (!atomic_read(&xreal_present))
 		return 0;
 
 	if (cmd == REG_OTG && !(data->byte & OTG_CONFIG_BIT)) {
@@ -173,6 +202,8 @@ static int __init otgkeep_init(void)
 		return ret;
 	}
 
+	timer_setup(&guard_timer, guard_expire, 0);
+
 	ret = register_kprobe(&kp_smbus);
 	if (ret) {
 		pr_err(DRV_NAME ": register_kprobe(i2c_smbus_xfer) failed: %d\n", ret);
@@ -189,11 +220,12 @@ static int __init otgkeep_init(void)
 
 static void __exit otgkeep_exit(void)
 {
+	del_timer_sync(&guard_timer);
 	usb_unregister_notify(&usb_nb);
 	unregister_kprobe(&kp_smbus);
 	unregister_kprobe(&kp);
-	pr_info(DRV_NAME ": unloaded, intercepted %lu, add %lu, remove %lu\n",
-		forced, seen_add, seen_remove);
+	pr_info(DRV_NAME ": unloaded, intercepted %lu, reg03 seen %lu, add %lu, remove %lu\n",
+		forced, seen_reg03, seen_add, seen_remove);
 }
 
 module_init(otgkeep_init);
