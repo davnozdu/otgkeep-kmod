@@ -44,6 +44,31 @@ static unsigned long ilmt_calls, ilmt_forced;
 static bool ilmt_hooked;
 #define BOOST_ILMT_MAX_UA 2450000
 
+static unsigned long svid_blocked, mode_blocked;
+static bool svid_hooked, mode_hooked, enter_hooked;
+
+/*
+ * Alt mode очкам не нужен: у MT6768 нет DP, а очки, не дождавшись
+ * DisplayPort, уходят в сброс и роняют USB-сеть. Заставляем DPM считать,
+ * что SVID/режимы не поддерживаются, — переговоры остаются в USB-only.
+ * x0 = возвращаемое значение.
+ */
+static int vdm_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	if (!atomic_read(&xreal_present))
+		return 0;
+
+	regs->regs[0] = (unsigned long)-1;
+	if (ri->rp->data == 1)
+		svid_blocked++;
+	else
+		mode_blocked++;
+
+	pr_info_ratelimited(DRV_NAME ": alt-mode blocked (%s: svid=%lu mode=%lu)\n",
+			    ri->rp->kp.symbol_name, svid_blocked, mode_blocked);
+	return 0;
+}
+
 /*
  * Detach приходит РАНЬШЕ, чем PD-стек снимает питание: линк рвётся,
  * через ~1.3 с идёт HardReset и otg_en = 0. Если сбрасывать флаг сразу,
@@ -279,12 +304,35 @@ static struct kprobe kp_ilmt = {
 	.pre_handler = boost_ilmt_pre,
 };
 
+/* три kretprobe на VDM-обнаружение: SVID, режимы, вход в режим */
+static struct kretprobe kr_svid = {
+	.kp = { .symbol_name = "tcpm_dpm_vdm_discover_svid" },
+	.handler = vdm_ret_handler,
+	.data = 1,
+	.maxactive = 8,
+};
+
+static struct kretprobe kr_mode = {
+	.kp = { .symbol_name = "tcpm_dpm_vdm_discover_mode" },
+	.handler = vdm_ret_handler,
+	.data = 2,
+	.maxactive = 8,
+};
+
+static struct kretprobe kr_enter = {
+	.kp = { .symbol_name = "tcpm_dpm_vdm_enter_mode" },
+	.handler = vdm_ret_handler,
+	.data = 2,
+	.maxactive = 8,
+};
+
 static int otgkeep_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu set_otg_calls=%lu set_otg_forced=%lu vbus_calls=%lu vbus_forced=%lu ilmt_calls=%lu ilmt_forced=%lu\n",
+	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu set_otg_calls=%lu set_otg_forced=%lu vbus_calls=%lu vbus_forced=%lu ilmt_calls=%lu ilmt_forced=%lu svid_blocked=%lu mode_blocked=%lu\n",
 		   atomic_read(&xreal_present), forced, seen_reg03,
 		   seen_add, seen_remove, set_otg_calls, set_otg_forced,
-		   vbus_calls, vbus_forced, ilmt_calls, ilmt_forced);
+		   vbus_calls, vbus_forced, ilmt_calls, ilmt_forced,
+		   svid_blocked, mode_blocked);
 	return 0;
 }
 
@@ -343,6 +391,17 @@ static int __init otgkeep_init(void)
 		pr_info(DRV_NAME ": hooked SYV690_set_boost_ilmt\n");
 	}
 
+	svid_hooked = (register_kretprobe(&kr_svid) == 0);
+	if (!svid_hooked)
+		pr_err(DRV_NAME ": kretprobe discover_svid failed\n");
+	else
+		pr_info(DRV_NAME ": blocking alt-mode svid discovery\n");
+
+	mode_hooked = (register_kretprobe(&kr_mode) == 0);
+	enter_hooked = (register_kretprobe(&kr_enter) == 0);
+	pr_info(DRV_NAME ": alt-mode hooks: svid=%d mode=%d enter=%d\n",
+		svid_hooked, mode_hooked, enter_hooked);
+
 	/* в 4.19 usb_register_notify() возвращает void */
 	usb_register_notify(&usb_nb);
 
@@ -355,6 +414,12 @@ static int __init otgkeep_init(void)
 static void __exit otgkeep_exit(void)
 {
 	remove_proc_entry(DRV_NAME, NULL);
+	if (enter_hooked)
+		unregister_kretprobe(&kr_enter);
+	if (mode_hooked)
+		unregister_kretprobe(&kr_mode);
+	if (svid_hooked)
+		unregister_kretprobe(&kr_svid);
 	del_timer_sync(&guard_timer);
 	usb_unregister_notify(&usb_nb);
 	if (ilmt_hooked)
