@@ -22,6 +22,8 @@
 #include <linux/byteorder/generic.h>
 #include <linux/timer.h>
 #include <linux/jiffies.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 
 #define DRV_NAME		"otgkeep"
 #define XREAL_VID		0x3318
@@ -192,6 +194,27 @@ static struct kprobe kp_smbus = {
 	.pre_handler = smbus_pre,
 };
 
+static int otgkeep_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "present=%d forced=%lu seen_reg03=%lu add=%lu remove=%lu\n",
+		   atomic_read(&xreal_present), forced, seen_reg03,
+		   seen_add, seen_remove);
+	return 0;
+}
+
+static int otgkeep_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, otgkeep_show, NULL);
+}
+
+static const struct file_operations otgkeep_fops = {
+	.owner = THIS_MODULE,
+	.open = otgkeep_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 static int __init otgkeep_init(void)
 {
 	int ret;
@@ -215,11 +238,14 @@ static int __init otgkeep_init(void)
 	usb_register_notify(&usb_nb);
 
 	pr_info(DRV_NAME ": armed (addr 0x%02x, VID %04x)\n", CHG_I2C_ADDR, XREAL_VID);
+
+	proc_create(DRV_NAME, 0444, NULL, &otgkeep_fops);
 	return 0;
 }
 
 static void __exit otgkeep_exit(void)
 {
+	remove_proc_entry(DRV_NAME, NULL);
 	del_timer_sync(&guard_timer);
 	usb_unregister_notify(&usb_nb);
 	unregister_kprobe(&kp_smbus);
