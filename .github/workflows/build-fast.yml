@@ -1,0 +1,61 @@
+name: build-module-fast
+
+# Собирает ТОЛЬКО модуль: дерево готовится через modules_prepare, символы берутся
+# из symvers/Module.symvers (снят с успешной полной сборки этого же ядра+конфига).
+# Полная сборка ядра не нужна, пока не меняется конфиг или коммит ядра.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-module-fast
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch kernel source (fire, LineageOS 23.2)
+        run: |
+          git init -q kernel
+          cd kernel
+          git remote add origin https://github.com/mt6768-dev/android_kernel_xiaomi_fire
+          git fetch -q --depth 1 origin d3984ee04b583b4c89f3125f1b07bf69df1c8936
+          git checkout -q FETCH_HEAD
+
+      - name: Install deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev \
+            device-tree-compiler gcc-aarch64-linux-gnu python3 zstd clang lld llvm
+
+      - name: Prepare tree + place Module.symvers
+        run: |
+          set -euo pipefail
+          mkdir -p kernel/out && cp configs/device.config kernel/out/.config
+          make -s -C kernel O="$PWD/kernel/out" ARCH=arm64 \
+               CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+               olddefconfig modules_prepare
+          cp symvers/Module.symvers kernel/out/Module.symvers
+          wc -l kernel/out/Module.symvers
+
+      - name: Build otgkeep_kmod.ko
+        run: |
+          set -euo pipefail
+          make -C kernel O="$PWD/kernel/out" M="$PWD" ARCH=arm64 \
+               CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+               OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+               modules
+          ls -l otgkeep_kmod.ko
+          strings otgkeep_kmod.ko | grep vermagic
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: otgkeep_kmod_fast
+          path: |
+            otgkeep_kmod.ko
+            magisk/
