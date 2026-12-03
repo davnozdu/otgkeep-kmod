@@ -44,7 +44,7 @@ static unsigned long seen_reg03;
 #define GUARD_GRACE_SEC 10
 static struct timer_list guard_timer;
 
-static void guard_expire(unsigned long data)
+static void guard_expire(struct timer_list *t)
 {
 	atomic_set(&xreal_present, 0);
 	pr_info(DRV_NAME ": grace over, hands off\n");
