@@ -97,6 +97,48 @@ static void patch_msgs(struct i2c_msg *msgs, int num)
 	}
 }
 
+/*
+ * Драйвер писал бы через i2c_transfer, но bq2589x/SYV690 использует
+ * i2c_smbus_write_byte_data -> i2c_smbus_xfer -> adapter->smbus_xfer,
+ * то есть i2c_transfer вообще не вызывается. Хукаем smbus напрямую.
+ *
+ * s32 i2c_smbus_xfer(struct i2c_adapter *adapter, u16 addr, unsigned short flags,
+ *                    char read_write, u8 command, int protocol,
+ *                    union i2c_smbus_data *data)
+ * x0=adapter x1=addr x2=flags x3=read_write x4=command x5=protocol x6=data
+ */
+static int smbus_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	unsigned long addr = regs->regs[1] & 0xffff;
+	unsigned long rw = regs->regs[3];
+	unsigned long cmd = regs->regs[4] & 0xff;
+	unsigned long proto = regs->regs[5];
+	union i2c_smbus_data *data = (union i2c_smbus_data *)regs->regs[6];
+
+	if (!atomic_read(&xreal_present))
+		return 0;
+	if (addr != CHG_I2C_ADDR)
+		return 0;
+	if (rw != I2C_SMBUS_WRITE)
+		return 0;
+	if (proto != I2C_SMBUS_BYTE_DATA || !data)
+		return 0;
+
+	if (cmd == REG_OTG && !(data->byte & OTG_CONFIG_BIT)) {
+		u8 orig = data->byte;
+
+		data->byte |= OTG_CONFIG_BIT;
+		forced++;
+		pr_info_ratelimited(DRV_NAME ": OTG off intercepted 0x%02x -> 0x%02x (total %lu)\n",
+				    orig, data->byte, forced);
+	}
+
+	if (cmd == REG_BOOST && data->byte != BOOST_VAL)
+		data->byte = BOOST_VAL;
+
+	return 0;
+}
+
 static int kp_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	struct i2c_msg *msgs = (struct i2c_msg *)regs->regs[1];
@@ -116,6 +158,11 @@ static struct kprobe kp = {
 	.pre_handler = kp_pre,
 };
 
+static struct kprobe kp_smbus = {
+	.symbol_name = "i2c_smbus_xfer",
+	.pre_handler = smbus_pre,
+};
+
 static int __init otgkeep_init(void)
 {
 	int ret;
@@ -123,6 +170,13 @@ static int __init otgkeep_init(void)
 	ret = register_kprobe(&kp);
 	if (ret) {
 		pr_err(DRV_NAME ": register_kprobe(i2c_transfer) failed: %d\n", ret);
+		return ret;
+	}
+
+	ret = register_kprobe(&kp_smbus);
+	if (ret) {
+		pr_err(DRV_NAME ": register_kprobe(i2c_smbus_xfer) failed: %d\n", ret);
+		unregister_kprobe(&kp);
 		return ret;
 	}
 
@@ -136,6 +190,7 @@ static int __init otgkeep_init(void)
 static void __exit otgkeep_exit(void)
 {
 	usb_unregister_notify(&usb_nb);
+	unregister_kprobe(&kp_smbus);
 	unregister_kprobe(&kp);
 	pr_info(DRV_NAME ": unloaded, intercepted %lu, add %lu, remove %lu\n",
 		forced, seen_add, seen_remove);
