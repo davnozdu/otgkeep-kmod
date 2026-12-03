@@ -53,19 +53,25 @@ static bool svid_hooked, mode_hooked, enter_hooked;
  * что SVID/режимы не поддерживаются, — переговоры остаются в USB-only.
  * x0 = возвращаемое значение.
  */
-static int vdm_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+static int svid_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	if (!atomic_read(&xreal_present))
 		return 0;
-
 	regs->regs[0] = (unsigned long)-1;
-	if (ri->rp->data == 1)
-		svid_blocked++;
-	else
-		mode_blocked++;
+	svid_blocked++;
+	pr_info_ratelimited(DRV_NAME ": alt-mode SVID blocked (total %lu)\n",
+			    svid_blocked);
+	return 0;
+}
 
-	pr_info_ratelimited(DRV_NAME ": alt-mode blocked (%s: svid=%lu mode=%lu)\n",
-			    ri->rp->kp.symbol_name, svid_blocked, mode_blocked);
+static int mode_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	if (!atomic_read(&xreal_present))
+		return 0;
+	regs->regs[0] = (unsigned long)-1;
+	mode_blocked++;
+	pr_info_ratelimited(DRV_NAME ": alt-mode mode/enter blocked (total %lu)\n",
+			    mode_blocked);
 	return 0;
 }
 
@@ -307,22 +313,19 @@ static struct kprobe kp_ilmt = {
 /* три kretprobe на VDM-обнаружение: SVID, режимы, вход в режим */
 static struct kretprobe kr_svid = {
 	.kp = { .symbol_name = "tcpm_dpm_vdm_discover_svid" },
-	.handler = vdm_ret_handler,
-	.data = 1,
+	.handler = svid_ret,
 	.maxactive = 8,
 };
 
 static struct kretprobe kr_mode = {
 	.kp = { .symbol_name = "tcpm_dpm_vdm_discover_mode" },
-	.handler = vdm_ret_handler,
-	.data = 2,
+	.handler = mode_ret,
 	.maxactive = 8,
 };
 
 static struct kretprobe kr_enter = {
 	.kp = { .symbol_name = "tcpm_dpm_vdm_enter_mode" },
-	.handler = vdm_ret_handler,
-	.data = 2,
+	.handler = mode_ret,
 	.maxactive = 8,
 };
 
