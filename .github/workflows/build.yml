@@ -43,6 +43,12 @@ jobs:
           ld.lld --version
           llvm-ar --version | head -1
 
+      - name: Cache kernel build
+        uses: actions/cache@v4
+        with:
+          path: kernel/out
+          key: kout-v1-${{ hashFiles('.github/workflows/build.yml') }}
+
       - name: Build kernel + Module.symvers
         run: |
           set -euo pipefail
@@ -90,6 +96,7 @@ jobs:
             otgkeep_kmod.ko
             BUILD.md
             magisk/
+            kernel/out/Module.symvers
 
       - name: Kernel log tail (если что-то падало выше)
         if: always()

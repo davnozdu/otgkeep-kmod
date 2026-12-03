@@ -2,68 +2,68 @@
 /*
  * otgkeep — не даёт драйверу зарядника снять OTG-питание, пока в порту очки XREAL.
  *
- * Зачем: на этом телефоне PD-стек MTK на Hard Reset переводит порт в
- * SRC_TRANS_DFT и снимает VBUS на ~750 мс. Очки One Pro без аккумулятора
- * это не переживают и перезагружаются. Перехватываем ЗАПИСЬ регистра
- * управления зарядника (SYV690 = BQ2589x-совместимый, REG03 бит5 = OTG_CONFIG)
- * и возвращаем бит на место ДО того, как байт уйдёт в чип. Чип команду
- * выключения не видит вообще — разрыва питания нет.
+ * Проблема: на fire PD-стек MTK на Hard Reset переводит порт в SRC_TRANS_DFT
+ * и снимает VBUS на ~750 мс. XREAL One Pro без аккумулятора это не переживает.
  *
- * Условие срабатывания: на USB-шине есть устройство XREAL (VID 3318).
- * Без очков модуль не вмешивается: зарядка, OTG на флешки и т.п. работают штатно.
+ * Решение: kprobe на i2c_transfer; в pre_handler правим буфер сообщения так,
+ * что запись REG03 (BQ2589x, бит5 = OTG_CONFIG) уходит в чип с восстановленным
+ * битом. Команда выключения до зарядника не доходит вообще — разрыва нет.
+ *
+ * Детект очков — через usb_register_notify. Чтение sysfs из kernel-домена
+ * запрещено SELinux (avc denied sysfs_usb_nonplat), поэтому sysfs не трогаем.
  */
 
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/i2c.h>
-#include <linux/kthread.h>
-#include <linux/delay.h>
-#include <linux/fs.h>
-#include <linux/slab.h>
+#include <linux/usb.h>
 #include <linux/atomic.h>
-#include <linux/uaccess.h>
-#include <linux/version.h>
+#include <linux/byteorder/generic.h>
 
 #define DRV_NAME		"otgkeep"
-#define XREAL_VID_STR		"3318"
+#define XREAL_VID		0x3318
 #define CHG_I2C_ADDR		0x6a	/* syv690 на i2c-6 */
 #define REG_OTG			0x03
-#define OTG_CONFIG_BIT		0x20	/* BQ2589X_OTG_CONFIG_MASK, shift 5 */
+#define OTG_CONFIG_BIT		0x20	/* BQ2589X_OTG_CONFIG_MASK (shift 5) */
 #define REG_BOOST		0x0a
-#define BOOST_VAL		0xb6	/* 5.25 В / 2.15 А; 0xc7 = 5.32 В / 2.45 А */
+#define BOOST_VAL		0xb6	/* 5.25 В / 2.15 А */
 
 static atomic_t xreal_present = ATOMIC_INIT(0);
-static struct task_struct *watch_task;
 static unsigned long forced;
+static unsigned long seen_add, seen_remove;
 
-static const char *vendor_path = "/sys/bus/usb/devices/1-1/idVendor";
-
-/* --- наличие очков: свой поток, чтобы в обработчике kprobe не было fs-работы --- */
-static int xreal_watch(void *unused)
+static int usb_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
-	char buf[8];
-	struct file *f;
-	loff_t pos;
-	int n;
+	struct usb_device *udev = data;
 
-	while (!kthread_should_stop()) {
-		f = filp_open(vendor_path, O_RDONLY, 0);
-		if (IS_ERR(f)) {
-			atomic_set(&xreal_present, 0);
-		} else {
-			pos = 0;
-			n = kernel_read(f, buf, sizeof(buf) - 1, &pos);
-			filp_close(f, NULL);
-			if (n >= 4 && !memcmp(buf, XREAL_VID_STR, 4))
-				atomic_set(&xreal_present, 1);
-			else
-				atomic_set(&xreal_present, 0);
-		}
-		msleep(250);
+	if (!udev)
+		return NOTIFY_DONE;
+	if (le16_to_cpu(udev->descriptor.idVendor) != XREAL_VID)
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case USB_DEVICE_ADD:
+		atomic_set(&xreal_present, 1);
+		seen_add++;
+		pr_info(DRV_NAME ": XREAL %04x:%04x attached, guarding OTG\n",
+			le16_to_cpu(udev->descriptor.idVendor),
+			le16_to_cpu(udev->descriptor.idProduct));
+		break;
+	case USB_DEVICE_REMOVE:
+		atomic_set(&xreal_present, 0);
+		seen_remove++;
+		pr_info(DRV_NAME ": XREAL detached, hands off\n");
+		break;
+	default:
+		break;
 	}
-	return 0;
+	return NOTIFY_OK;
 }
+
+static struct notifier_block usb_nb = {
+	.notifier_call = usb_notify,
+};
 
 static void patch_msgs(struct i2c_msg *msgs, int num)
 {
@@ -87,8 +87,8 @@ static void patch_msgs(struct i2c_msg *msgs, int num)
 		if (b[0] == REG_OTG && !(b[1] & OTG_CONFIG_BIT)) {
 			b[1] |= OTG_CONFIG_BIT;
 			forced++;
-			pr_info_ratelimited(DRV_NAME ": OTG off intercepted (val 0x%02x -> 0x%02x), total %lu\n",
-					    b[1] & ~OTG_CONFIG_BIT, b[1], forced);
+			pr_info_ratelimited(DRV_NAME ": OTG off intercepted -> 0x%02x (total %lu)\n",
+					    b[1], forced);
 		}
 
 		/* REG0A: держим поднятый лимит/напряжение буста */
@@ -120,30 +120,29 @@ static int __init otgkeep_init(void)
 {
 	int ret;
 
-	watch_task = kthread_run(xreal_watch, NULL, DRV_NAME "_watch");
-	if (IS_ERR(watch_task)) {
-		pr_err(DRV_NAME ": no watch thread\n");
-		return PTR_ERR(watch_task);
-	}
-
-	kp.symbol_name = "i2c_transfer";
 	ret = register_kprobe(&kp);
 	if (ret) {
 		pr_err(DRV_NAME ": register_kprobe(i2c_transfer) failed: %d\n", ret);
-		kthread_stop(watch_task);
 		return ret;
 	}
 
-	pr_info(DRV_NAME ": armed, guarding OTG_CONFIG on 0x%02x\n", CHG_I2C_ADDR);
+	ret = usb_register_notify(&usb_nb);
+	if (ret) {
+		pr_err(DRV_NAME ": usb_register_notify failed: %d\n", ret);
+		unregister_kprobe(&kp);
+		return ret;
+	}
+
+	pr_info(DRV_NAME ": armed (addr 0x%02x, VID %04x)\n", CHG_I2C_ADDR, XREAL_VID);
 	return 0;
 }
 
 static void __exit otgkeep_exit(void)
 {
+	usb_unregister_notify(&usb_nb);
 	unregister_kprobe(&kp);
-	if (watch_task)
-		kthread_stop(watch_task);
-	pr_info(DRV_NAME ": unloaded, intercepted %lu writes\n", forced);
+	pr_info(DRV_NAME ": unloaded, intercepted %lu, add %lu, remove %lu\n",
+		forced, seen_add, seen_remove);
 }
 
 module_init(otgkeep_init);
